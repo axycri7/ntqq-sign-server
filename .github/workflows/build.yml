@@ -1,0 +1,120 @@
+name: Build and Push Docker Image
+
+on:
+  schedule:
+    # Check upstream every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if upstream commit is already built'
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build-docker-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  UPSTREAM_REPO: Micuks/ntqq-sign-server
+  UPSTREAM_BRANCH: master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check upstream commit
+        id: check
+        env:
+          FORCE_BUILD: ${{ inputs.force || false }}
+        run: |
+          IMAGE_NAME="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          UPSTREAM_SHA="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | awk '{print $1}')"
+
+          if [ -z "${UPSTREAM_SHA}" ]; then
+            echo "::error::Failed to resolve upstream commit for ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
+            exit 1
+          fi
+
+          SHORT_SHA="${UPSTREAM_SHA:0:7}"
+          TAG_REF="${REGISTRY}/${IMAGE_NAME}:sha-${SHORT_SHA}"
+
+          echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+
+          echo "Upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} is at ${UPSTREAM_SHA} (${SHORT_SHA})"
+
+          if [ "${FORCE_BUILD}" = "true" ]; then
+            echo "Force build requested; proceeding."
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          elif docker manifest inspect "${TAG_REF}" > /dev/null 2>&1; then
+            echo "Image ${TAG_REF} already exists in GHCR; skipping build."
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Image ${TAG_REF} not found in GHCR; building new image."
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout upstream repository
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.check.outputs.upstream_sha }}
+          path: upstream
+
+      - name: Prepare image tags
+        if: steps.check.outputs.should_build == 'true'
+        id: meta
+        run: |
+          BASE="${REGISTRY}/${{ steps.check.outputs.image_name }}"
+          QQ_VER="$(grep -oE 'linuxqq_[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' upstream/Dockerfile | head -n1 | sed 's/^linuxqq_//' || true)"
+
+          {
+            echo "tags<<EOF"
+            echo "${BASE}:latest"
+            echo "${BASE}:sha-${{ steps.check.outputs.short_sha }}"
+            if [ -n "${QQ_VER}" ]; then
+              echo "${BASE}:${QQ_VER}"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./upstream
+          file: ./upstream/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Automated GHCR build of https://github.com/Micuks/ntqq-sign-server
+            org.opencontainers.image.revision=${{ steps.check.outputs.upstream_sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
